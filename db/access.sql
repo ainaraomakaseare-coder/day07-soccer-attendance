@@ -78,23 +78,27 @@ begin
  select coalesce(jsonb_agg(x),'[]'::jsonb) into event_ids from jsonb_array_elements(result->'events') x where scope='all' or x->>'squad'=scope;
  result:=result||jsonb_build_object('scope',scope,'events',event_ids,
   'can_admin',coalesce(me.is_admin,false),
+  -- 会計係（finance.sql）は管理画面に入らずに、自分の画面からメイン会計を編集できる。
+  'can_treasurer',coalesce(me.is_treasurer,false),
   -- 本人には保存済みナンバーを返し、次回の回答フォームへ復元する。
   -- 他メンバーのナンバーは従来どおり管理者にしか返さない。
   'me',case when me.id is not null then jsonb_build_object('id',me.id,'name',me.name,'has_vehicle_plate',me.vehicle_plate<>'','vehicle_plate',me.vehicle_plate) else null end,
   'members',coalesce((select jsonb_agg(x || case when p_admin is true then
-    jsonb_build_object('email',m.email,'vehicle_plate',m.vehicle_plate,'is_admin',m.is_admin) else '{}'::jsonb end)
+    jsonb_build_object('email',m.email,'vehicle_plate',m.vehicle_plate,'is_admin',m.is_admin,'is_treasurer',m.is_treasurer) else '{}'::jsonb end)
     from jsonb_array_elements(result->'members') x join members m on m.id=(x->>'id')::uuid where scope='all' or m.squad=scope),'[]'::jsonb),
   'answers',coalesce((select jsonb_agg(case when p_admin is true then x else (x-'vehicle_plate')||jsonb_build_object('has_vehicle_plate',coalesce(x->>'vehicle_plate','')<>'') end)
     from jsonb_array_elements(result->'answers') x where exists(select 1 from jsonb_array_elements(event_ids) e where e->>'id'=x->>'event_id')),'[]'::jsonb),
   'guests',coalesce((select jsonb_agg(case when p_admin is true then x else (x-'vehicle_plate')||jsonb_build_object('has_vehicle_plate',coalesce(x->>'vehicle_plate','')<>'') end)
     from jsonb_array_elements(result->'guests') x where exists(select 1 from jsonb_array_elements(event_ids) e where e->>'id'=x->>'event_id')),'[]'::jsonb),
   'notices',coalesce((select jsonb_agg(x) from jsonb_array_elements(result->'notices') x where scope='all' or x->>'squad'=scope),'[]'::jsonb),
-  'ledger',case when p_admin is not true then '[]'::jsonb else coalesce((select jsonb_agg(x) from jsonb_array_elements(result->'ledger') x where scope='all' or x->>'squad'=scope),'[]'::jsonb) end,
+  -- 会計の明細はメインの全メンバーに公開（お金の流れを全員が確認できるように）。ジュニアの共有リンクには返さない。
+  'ledger',case when scope='junior' then '[]'::jsonb else coalesce((select jsonb_agg(x) from jsonb_array_elements(result->'ledger') x where scope='all' or x->>'squad'=scope),'[]'::jsonb) end,
   'bibs',case when scope='main' then '[]'::jsonb else result->'bibs' end,
   'history',coalesce((select jsonb_agg(case when p_admin is true then x else x||jsonb_build_object('before_value',nullif(x->'before_value','null'::jsonb)-'vehicle_plate','after_value',nullif(x->'after_value','null'::jsonb)-'vehicle_plate') end)
     from jsonb_array_elements(result->'history') x where p_admin is true or (x->>'squad'=scope and x->>'action' not in ('ledger','delete_ledger','settings','points_charge','points_adjust','points_request','points_request_cancel'))),'[]'::jsonb));
  if p_admin is true then result:=result||jsonb_build_object('registration_code',(select registration_code from team_config where id=1)); end if;
- if p_admin is not true then result:=result-'main_opening'-'junior_opening'-'main_fee'-'junior_fee'; end if;
+ if p_admin is not true then result:=result-'junior_opening'-'junior_fee'; end if;
+ if scope='junior' then result:=result-'main_opening'-'main_fee'; end if;
  -- 参加費ポイント（points.sql）。本人には自分の残数、管理者には全員の残数と申請を返す。
  result:=app_points_home(result,me,p_admin,scope);
  return result;
@@ -136,6 +140,13 @@ begin
    select actual_actor,'grant_admin','member:'||id,jsonb_build_object('is_admin',false),jsonb_build_object('name',name,'is_admin',true),'main' from members where id=item;
    update team_config set data_version=data_version+1 where id=1;
   end if;
+  return team_home(p_key,true);
+ end if;
+ if p_action='set_role' then
+  -- 権限の付与・解除（一般／会計係／管理者）。自分の権限は他の管理者が変更する。
+  if p_admin is not true then raise exception '管理者権限がありません' using errcode='42501'; end if;
+  perform app_check_admin(p_key);
+  perform app_set_member_role(item,p_data->>'role',me.id,actual_actor);
   return team_home(p_key,true);
  end if;
  if p_action='delete_member' then
@@ -189,6 +200,8 @@ begin
    plate:=app_validate_plate(coalesce(nullif(trim(p_data->>'vehicle_plate'),''),(select nullif(vehicle_plate,'') from attendance where member_id=target_member and event_id=target_event),(select vehicle_plate from members where id=target_member)));
   end if;
  end if;
+ -- 予定の終了後は出欠・助っ人を固定する。修正は管理画面から（finance.sql）。
+ if p_admin is not true and p_action in ('answer','undo_answer','guest','delete_guest') then perform app_event_lock_guard(target_event); end if;
  if p_action='answer' and p_data->>'status'='yes' then perform app_points_guard(target_member,target_event); end if;
  if p_action='undo_answer' and hist.before_value->>'status'='yes' then perform app_points_guard(target_member,target_event); end if;
  if p_action='guest' then
@@ -224,6 +237,8 @@ begin
   -- チャージを会計に記録したらポイントも同時に付与・修正する（points.sql）。
   item:=(select (after_value->>'id')::uuid from team_history where id=h_id);
   perform app_ledger_charge_sync(item,nullif(p_data->>'charge_member_id','')::uuid,nullif(p_data->>'point_request_id','')::uuid,actual_actor);
+  -- 退会時の返金（finance.sql）。返金額÷参加費のポイントを差し引く。
+  perform app_ledger_refund_sync(item,nullif(p_data->>'refund_member_id','')::uuid,actual_actor);
   update team_history set after_value=(select to_jsonb(l) from team_ledger l where id=item) where id=h_id;
  elsif p_action='delete_ledger' then
   delete from team_points where ledger_id=item;
@@ -255,6 +270,7 @@ begin
  select * into g from team_guests where id=p_id;
  if not found then raise exception '助っ人が見つかりません'; end if;
  select squad into event_scope from events where id=g.event_id;
+ if p_admin is not true then perform app_event_lock_guard(g.event_id); end if;
  if p_admin is not true then
   if event_scope='main' and g.created_by is distinct from me.id then raise exception 'このゲストの削除は追加者または管理者が行えます' using errcode='42501'; end if;
   if event_scope='junior' and coalesce(p_key,'')='' then raise exception 'このグループは変更できません' using errcode='42501'; end if;

@@ -119,7 +119,9 @@ begin
  if p_actor is null or length(trim(p_actor)) not between 1 and 80 then raise exception '入力者名を1〜80文字で入力してください'; end if;
  if p_data is null or jsonb_typeof(p_data) <> 'object' then raise exception '入力形式が正しくありません'; end if;
  if octet_length(p_data::text)>20000 then raise exception '入力が長すぎます'; end if;
- if p_action in ('event','delete_event','ledger','delete_ledger','archive_member','settings','rotate_link') and p_admin is not true then
+ if p_action in ('event','delete_event','ledger','delete_ledger','archive_member','settings','rotate_link') and p_admin is not true
+  -- 会計係（finance.sql）はメイン会計の記録・修正・削除だけできる。
+  and not (p_action in ('ledger','delete_ledger') and app_is_treasurer(p_key)) then
   raise exception '管理者だけが変更できます' using errcode='42501';
  end if;
  item := nullif(p_data->>'id','')::uuid;
@@ -142,10 +144,12 @@ begin
    into new_value from members where id=item;
   entity_key := 'member:'||item;
  elsif p_action='archive_member' then
-  select jsonb_build_object('id',id,'name',name,'active',active) into old_value from members where id=item;
+  select jsonb_build_object('id',id,'name',name,'active',active,'number',number,'squad',squad) into old_value from members where id=item;
   if not found then raise exception 'メンバーが見つかりません'; end if;
   update members set active=coalesce((p_data->>'active')::boolean,false) where id=item;
-  new_value := old_value||jsonb_build_object('active',coalesce((p_data->>'active')::boolean,false)); entity_key:='member:'||item;
+  -- 名簿番号を前に詰める（finance.sql）。削除した人の番号は外し、元に戻した人は最後の番号にする。
+  perform app_member_number_on_archive(item);
+  new_value := old_value||jsonb_build_object('active',coalesce((p_data->>'active')::boolean,false),'number',(select number from members where id=item)); entity_key:='member:'||item;
  elsif p_action='event' then
   if item is null then
    insert into events(event_date,squad) values((p_data->>'event_date')::date,p_data->>'squad') returning id into item;
@@ -221,17 +225,26 @@ begin
    select to_jsonb(l) into old_value from team_ledger l where id=item;
    if not found then raise exception '会計記録が見つかりません'; end if;
   end if;
+  if p_admin is not true and (p_data->>'squad' is distinct from 'main' or coalesce(old_value->>'squad','main')<>'main') then
+   raise exception '会計係はメイン会計だけ編集できます' using errcode='42501';
+  end if;
+  -- 回ごとの記録（finance.sql）：対象の予定とメンバー参加数（ポイントで支払った人数）。
+  eid:=nullif(p_data->>'event_id','')::uuid;
+  if eid is not null and not exists(select 1 from events where id=eid and squad=p_data->>'squad') then raise exception '対象の予定が見つかりません'; end if;
   item:=coalesce(item,gen_random_uuid());
-  insert into team_ledger(id,squad,entry_date,description,expense,fee,people,income,planned,note)
+  insert into team_ledger(id,squad,entry_date,description,expense,fee,people,income,planned,note,member_people,event_id)
    values(item,p_data->>'squad',(p_data->>'entry_date')::date,trim(p_data->>'description'),coalesce((p_data->>'expense')::int,0),
     coalesce((p_data->>'fee')::int,0),coalesce((p_data->>'people')::int,0),nullif(p_data->>'income','')::int,
-    coalesce((p_data->>'planned')::boolean,false),left(coalesce(p_data->>'note',''),1000))
+    coalesce((p_data->>'planned')::boolean,false),left(coalesce(p_data->>'note',''),1000),
+    coalesce(nullif(p_data->>'member_people','')::int,0),eid)
    on conflict(id) do update set entry_date=excluded.entry_date,description=excluded.description,expense=excluded.expense,
-    fee=excluded.fee,people=excluded.people,income=excluded.income,planned=excluded.planned,note=excluded.note;
+    fee=excluded.fee,people=excluded.people,income=excluded.income,planned=excluded.planned,note=excluded.note,
+    member_people=excluded.member_people,event_id=excluded.event_id;
   select to_jsonb(l) into new_value from team_ledger l where id=item; entity_key:='ledger:'||item;
  elsif p_action='delete_ledger' then
   select to_jsonb(l) into old_value from team_ledger l where id=item;
   if not found then raise exception '会計記録が見つかりません'; end if;
+  if p_admin is not true and old_value->>'squad'<>'main' then raise exception '会計係はメイン会計だけ編集できます' using errcode='42501'; end if;
   delete from team_ledger where id=item; entity_key:='ledger:'||item;
  elsif p_action='bib' then
   if item is not null then
@@ -251,6 +264,11 @@ begin
   old_value:=jsonb_build_object('year_start_month',cfg.year_start_month,'main_fee',cfg.main_fee,'junior_fee',cfg.junior_fee,'main_opening',cfg.main_opening,'junior_opening',cfg.junior_opening,'bib_guide',cfg.bib_guide);
   update team_config set year_start_month=(p_data->>'year_start_month')::int,main_fee=(p_data->>'main_fee')::int,junior_fee=(p_data->>'junior_fee')::int,
    main_opening=(p_data->>'main_opening')::bigint,junior_opening=(p_data->>'junior_opening')::bigint,bib_guide=left(coalesce(p_data->>'bib_guide',''),2000) where id=1;
+  if p_data ? 'guest_fee' then
+   if (p_data->>'guest_fee')::int not between 0 and 1000000 then raise exception '設定値を確認してください'; end if;
+   update team_config set guest_fee=(p_data->>'guest_fee')::int where id=1;
+   old_value:=old_value||jsonb_build_object('guest_fee',cfg.guest_fee);
+  end if;
   if p_data ? 'points_start' then
    update team_config set points_start=nullif(p_data->>'points_start','')::date where id=1;
    old_value:=old_value||jsonb_build_object('points_start',cfg.points_start);
