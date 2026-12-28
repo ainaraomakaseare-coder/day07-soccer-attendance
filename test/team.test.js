@@ -1,6 +1,6 @@
 const {test}=require('node:test');const assert=require('node:assert/strict');
 const fs=require('node:fs');const path=require('node:path');
-const {createDB,rpc,root}=require('./team-fixture');const M=require('../js/team-model');
+const {createDB,rpc,root,freezeClock}=require('./team-fixture');const M=require('../js/team-model');
 test('main identity, junior scope, vehicle memory and guest permissions',async(t)=>{
  const db=await createDB();t.after(()=>db.close());
  const c=(await db.query('select * from team_config')).rows[0];
@@ -48,10 +48,13 @@ test('main identity, junior scope, vehicle memory and guest permissions',async(t
   h=await write('undo_answer',{history_id:hist});assert.equal(h.answers[0].vehicle_plate,undefined);assert.equal((await home('admin')).answers.find(a=>a.member_id===mid).vehicle_plate,'横浜 300 あ 1234');await write('answer',{event_id:eid,member_id:mid,status:'yes',car:'yes'});
   h=await write('answer',{event_id:eid,member_id:other,status:'yes'},'admin');assert.ok(h.answers.some(a=>a.member_id===other));
  });
- await t.test('financial values and history are only returned to administrators',async()=>{
-  await write('ledger',{squad:'main',entry_date:'2026-09-01',description:'非公開の会計',expense:9876,fee:300,people:2},'admin');
-  const ah=await home('admin');assert.ok(ah.ledger.length);assert.ok(ah.history.some(h=>h.action==='ledger'));
-  for(const mode of ['main','other','junior']){const h=await home(mode);assert.deepEqual(h.ledger,[]);assert.equal(h.main_opening,undefined);assert.equal(h.main_fee,undefined);assert.ok(!JSON.stringify(h).includes('非公開の会計'));assert.ok(!h.history.some(x=>['ledger','delete_ledger','settings'].includes(x.action)));}
+ await t.test('main ledger rows are open to every main member; junior links and change history stay private',async()=>{
+  await write('ledger',{squad:'main',entry_date:'2026-09-01',description:'メインの会計',expense:9876,fee:300,people:2},'admin');
+  await write('ledger',{squad:'junior',entry_date:'2026-09-01',description:'ジュニアの会計',expense:1,fee:0,people:0},'admin');
+  const ah=await home('admin');assert.equal(ah.ledger.length,2);assert.ok(ah.history.some(h=>h.action==='ledger'));
+  for(const mode of ['main','other']){const h=await home(mode);assert.deepEqual(h.ledger.map(l=>l.description),['メインの会計']);assert.equal(h.main_opening,0);assert.equal(h.junior_opening,undefined);assert.ok(!h.history.some(x=>['ledger','delete_ledger','settings'].includes(x.action)));
+   await assert.rejects(write('ledger',{squad:'main',entry_date:'2026-09-01',description:'改ざん',expense:0,fee:0,people:0},mode),/管理者/);}
+  const j=await home('junior');assert.deepEqual(j.ledger,[]);assert.equal(j.main_opening,undefined);assert.equal(j.main_fee,undefined);assert.ok(!JSON.stringify(j).includes('メインの会計'));
  });
  await t.test('stale versions rejected on main and notices belong to self',async()=>{
   const h=await home();await write('answer',{event_id:eid,member_id:mid,status:'yes',car:'no'});
@@ -158,7 +161,7 @@ test('isolated PostgreSQL: migration, legacy tests and team workflows',async(t)=
   require('node:child_process').execFileSync(process.execPath,[path.join(root,'scripts/prepare-migration.js')]);
   const sql=fs.readFileSync(path.join(root,'work/migration.sql'),'utf8');
   assert.ok(sql.includes('BEGIN;'));assert.ok(sql.includes('COMMIT;'));assert.ok(!sql.includes('select admin_token as'));
-  await db.exec(sql);assert.equal((await cfg()).admin_token,admin);assert.equal((await cfg()).shared_token,key);
+  await db.exec(sql);await freezeClock(db);assert.equal((await cfg()).admin_token,admin);assert.equal((await cfg()).shared_token,key);
  });
  await t.test('all original 33 DB cases pass',async()=>{
   await db.exec(fs.readFileSync(path.join(root,'test/db.test.sql'),'utf8').replace(/^\\.*$/mg,''));
@@ -321,7 +324,7 @@ test('participation points: charge, request, consumption, zero-balance block and
   await assert.rejects(points('cancel_request',{id},'other'),/自分/);
   h=await points('cancel_request',{id});assert.deepEqual(h.my_point_requests,[]);
   h=await home('other');assert.equal(h.points,undefined);assert.equal(h.point_requests,undefined);assert.equal(h.me.points.total,12);
-  assert.ok(!h.history.some(x=>x.action.startsWith('points_')));assert.deepEqual(h.ledger,[]);
+  assert.ok(!h.history.some(x=>x.action.startsWith('points_')));assert.ok(h.ledger.some(l=>l.charge_member_id===mid));
   const j=await home('junior');assert.equal(j.points_start,undefined);assert.equal(j.points,undefined);
   await assert.rejects(rpc(db,'team_points',{p_key:c.shared_token,p_admin:false,p_version:j.version,p_actor:'x',p_action:'request',p_data:{amount:2000}}),/メイン/);
   await assert.rejects(rpc(db,'team_points',{p_key:'',p_admin:false,p_version:j.version,p_actor:'x',p_action:'request',p_data:{amount:2000}}),/ログイン/);
@@ -383,18 +386,34 @@ test('points: non-target events, charges entered in the ledger and the public fi
   h=await points('charge',{member_id:mid,amount:2000},'admin');assert.equal(h.points[mid].total,22);
   h=await write('delete_ledger',{id:linked.id},'admin');assert.equal(h.points[mid].total,11);
  });
- await t.test('everyone sees the finance summary, but not the ledger rows',async()=>{
-  await write('settings',{year_start_month:4,main_fee:200,junior_fee:100,main_opening:10000,junior_opening:0,bib_guide:''},'admin');
-  await write('ledger',{squad:'main',entry_date:'2026-12-06',description:'体育館',expense:2600,fee:0,people:0},'admin');
+ await t.test('finance summary follows the treasurer formula and every member sees the rows',async()=>{
+  await write('settings',{year_start_month:4,main_fee:200,junior_fee:100,guest_fee:300,main_opening:10000,junior_opening:0,bib_guide:''},'admin');
+  // 会計に記録したチャージ 2000円。回ごとの記録：メンバー3人・助っ人2人×300円・グラウンド代2600円。
+  await write('ledger',{squad:'main',entry_date:'2026-12-05',description:'チャージ（会計本人）',expense:0,fee:0,people:0,income:2000,charge_member_id:mid},'admin');
+  await assert.rejects(write('ledger',{squad:'main',entry_date:'2026-12-06',description:'x',expense:0,fee:0,people:0,event_id:'99999999-9999-4999-8999-999999999999'},'admin'),/予定/);
+  h=await write('ledger',{squad:'main',entry_date:'2026-12-06',description:'12/6 練習',expense:2600,fee:300,people:2,member_people:3,event_id:prac},'admin');
+  assert.equal(h.ledger.find(l=>l.event_id===prac).member_people,3);
+  await write('ledger',{squad:'main',entry_date:'2026-12-10',description:'忘年会補助',expense:1000,fee:0,people:0},'admin');
   await write('ledger',{squad:'main',entry_date:'2026-12-20',description:'未確定',expense:5000,fee:0,people:0,planned:true},'admin');
-  // 口座：10000 + 2000（ボタンチャージ分は行を消したので0）… 実際の行で検算する
   const a=await home('admin');const account=M.ledger(a,'main').balance;
-  await write('answer',{event_id:prac,member_id:mid,status:'yes'});
-  const me=await home();assert.deepEqual(me.ledger,[]);
-  assert.equal(me.finance.account_balance,account);assert.equal(me.points_start,'2026-12-01');
-  assert.equal(me.me.points.remaining,10);
-  assert.equal(me.finance.charge_balance,10*200);assert.equal(me.finance.surplus,account-2000);
-  assert.ok(!JSON.stringify(me).includes('体育館'));
+  const me=await home();assert.ok(me.ledger.some(l=>l.description==='忘年会補助'));
+  const f=me.finance;
+  assert.equal(f.charge_in,2000);assert.equal(f.member_count,3);assert.equal(f.charge_balance,2000-3*200);
+  assert.equal(f.guest_count,2);assert.equal(f.session_income,600);assert.equal(f.session_expense,2600);
+  assert.equal(f.other_expense,1000);assert.equal(f.opening,10000);
+  assert.equal(f.surplus,10000+3*200+2*300-2600-1000);
+  assert.equal(f.account_balance,account);assert.equal(f.account_balance,f.charge_balance+f.surplus);
+ });
+ await t.test('a refund on leaving takes the remaining points and is subtracted from the charge balance',async()=>{
+  const base={squad:'main',entry_date:'2026-12-21',description:'退会返金（会計本人）',fee:0,people:0};
+  await assert.rejects(write('ledger',{...base,expense:300,refund_member_id:mid},'admin'),/残りポイント×参加費/);
+  await assert.rejects(write('ledger',{...base,expense:200,income:200,refund_member_id:mid},'admin'),/収入・人数は0/);
+  const before=(await home('admin')).points[mid].remaining;
+  h=await write('ledger',{...base,expense:before*200,refund_member_id:mid},'admin');
+  assert.equal(h.points[mid].remaining,0);assert.equal(h.finance.refunds,before*200);
+  assert.equal(h.finance.charge_balance,2000-600-before*200);
+  const row=h.ledger.find(l=>l.refund_member_id===mid);
+  h=await write('delete_ledger',{id:row.id},'admin');assert.equal(h.points[mid].remaining,before);assert.equal(h.finance.refunds,0);
  });
 });
 test('points migration links earlier button charges to their ledger rows',async(t)=>{
@@ -408,4 +427,85 @@ test('points migration links earlier button charges to their ledger rows',async(
  h=await rpc(db,'team_home',{p_key:c.admin_token,p_admin:true});const row=h.ledger[0];
  assert.equal(row.charge_member_id,mid);
  h=await call('team_write','ledger',{...row,note:'修正'});assert.equal(h.points[mid].total,11);
+});
+test('roles, attendance lock after the event, and roster numbers that close up',async(t)=>{
+ const db=await createDB();t.after(()=>db.close());
+ const c=(await db.query('select * from team_config')).rows[0];
+ const users={boss:'77777777-7777-4777-8777-777777777771',acc:'77777777-7777-4777-8777-777777777772',pl:'77777777-7777-4777-8777-777777777773'};
+ for(const [k,id] of Object.entries(users))await db.query('insert into auth.users(id,email) values($1,$2)',[id,k+'@example.com']);
+ const as=mode=>mode==='admin'?{key:c.admin_token,admin:true,user:''}:mode==='boss-admin'?{key:'',admin:true,user:users.boss}:{key:'',admin:false,user:users[mode]};
+ const home=(mode)=>{const a=as(mode);return rpc(db,'team_home',{p_key:a.key,p_admin:a.admin},a.user);};
+ const write=async(action,payload,mode)=>{const a=as(mode);return rpc(db,'team_write',{p_key:a.key,p_admin:a.admin,p_version:(await home(mode)).version,p_actor:'x',p_action:action,p_data:payload},a.user);};
+ const points=async(action,payload,mode)=>{const a=as(mode);return rpc(db,'team_points',{p_key:a.key,p_admin:a.admin,p_version:(await home(mode)).version,p_actor:'x',p_action:action,p_data:payload},a.user);};
+ const ids={};
+ for(const [k,n] of [['boss','1'],['acc','2'],['pl','3']]){const h=await write('member',{squad:'main',name:k,email:k+'@example.com',number:n},'admin');ids[k]=h.members.find(m=>m.name===k).id;}
+ await t.test('admins set and remove roles; the treasurer edits only the main ledger',async()=>{
+  await assert.rejects(write('set_role',{id:ids.acc,role:'treasurer'},'pl'),/管理者/);
+  let h=await write('set_role',{id:ids.boss,role:'admin'},'admin');assert.equal(h.members.find(m=>m.id===ids.boss).is_admin,true);
+  h=await write('set_role',{id:ids.acc,role:'treasurer'},'boss-admin');
+  assert.equal(h.members.find(m=>m.id===ids.acc).is_treasurer,true);assert.equal(h.history[0].action,'set_role');assert.equal(h.history[0].actor,'boss');
+  await assert.rejects(write('set_role',{id:ids.boss,role:'member'},'boss-admin'),/自分の権限/);
+  await assert.rejects(write('set_role',{id:ids.boss,role:'member'},'admin'),/管理者が1人もいなくなる/);
+  await assert.rejects(write('set_role',{id:ids.pl,role:'boss'},'admin'),/権限を選んで/);
+  const acc=await home('acc');assert.equal(acc.can_treasurer,true);assert.equal(acc.can_admin,false);assert.ok(acc.points);
+  await assert.rejects(rpc(db,'team_home',{p_key:'',p_admin:true},users.acc),/管理者/);
+  h=await write('ledger',{squad:'main',entry_date:'2026-09-05',description:'グラウンド代',expense:4000,fee:300,people:1,member_people:5},'acc');
+  const row=h.ledger.find(l=>l.description==='グラウンド代');assert.equal((await home('admin')).history[0].actor,'acc');
+  h=await write('ledger',{...row,expense:3800},'acc');assert.equal(h.ledger.find(l=>l.id===row.id).expense,3800);
+  await assert.rejects(write('ledger',{squad:'junior',entry_date:'2026-09-05',description:'x',expense:0,fee:0,people:0},'acc'),/メイン会計/);
+  await assert.rejects(write('ledger',{squad:'main',entry_date:'2026-09-05',description:'x',expense:0,fee:0,people:0},'pl'),/管理者/);
+  await assert.rejects(write('event',{squad:'main',event_date:'2026-09-09'},'acc'),/管理者/);
+  await assert.rejects(write('settings',{year_start_month:4,main_fee:0,junior_fee:0,main_opening:0,junior_opening:0},'acc'),/管理者/);
+  await assert.rejects(points('adjust',{member_ids:[ids.pl],delta:1,reason:'x'},'acc'),/管理者/);
+  // 会計係は追加申請を「会計に記録」で承認でき、却下もできる
+  h=await points('request',{amount:2000},'pl');const req=h.my_point_requests[0].id;
+  h=await write('ledger',{squad:'main',entry_date:'2026-09-05',description:'チャージ（pl）',expense:0,fee:0,people:0,income:2000,charge_member_id:ids.pl,point_request_id:req},'acc');
+  assert.equal(h.points[ids.pl].total,11);
+  h=await points('request',{amount:2000},'pl');
+  h=await points('cancel_request',{id:h.my_point_requests[0].id},'acc');assert.equal(h.point_requests.length,0);
+  h=await write('delete_ledger',{id:row.id},'acc');assert.ok(!h.ledger.some(l=>l.id===row.id));
+  // 会計係を外すと編集できなくなる
+  await write('set_role',{id:ids.acc,role:'member'},'boss-admin');
+  assert.equal((await home('acc')).can_treasurer,false);assert.equal((await home('acc')).points,undefined);
+  await assert.rejects(write('ledger',{squad:'main',entry_date:'2026-09-05',description:'x',expense:0,fee:0,people:0},'acc'),/管理者/);
+  // 管理者を外す（ほかに管理者がいれば可）
+  await write('set_role',{id:ids.acc,role:'admin'},'boss-admin');
+  h=await write('set_role',{id:ids.boss,role:'member'},'admin');assert.equal(h.members.find(m=>m.id===ids.boss).is_admin,false);
+  await assert.rejects(home('boss-admin'),/管理者/);
+ });
+ await t.test('after the event ends members cannot change attendance or guests; admins still can',async()=>{
+  // テストの現在時刻は 2026-08-31 12:00 JST
+  let h=await write('event',{squad:'main',event_date:'2026-08-31',start_time:'09:00',end_time:'11:00'},'admin');const ended=h.events.find(e=>e.event_date==='2026-08-31').id;
+  h=await write('event',{squad:'main',event_date:'2026-08-31',start_time:'18:00',end_time:'20:00'},'admin');const later=h.events.find(e=>e.event_date==='2026-08-31'&&e.id!==ended).id;
+  h=await write('event',{squad:'main',event_date:'2026-08-30'},'admin');const yesterday=h.events.find(e=>e.event_date==='2026-08-30').id;
+  h=await write('event',{squad:'main',event_date:'2026-08-31'},'admin');const today=h.events.find(e=>e.event_date==='2026-08-31'&&!e.end_time).id;
+  for(const ev of [ended,yesterday])await assert.rejects(write('answer',{event_id:ev,member_id:ids.pl,status:'no'},'pl'),/終了/);
+  for(const ev of [later,today])await write('answer',{event_id:ev,member_id:ids.pl,status:'no'},'pl');
+  await assert.rejects(write('guest',{event_id:ended,name:'後から助っ人',status:'yes'},'pl'),/終了/);
+  h=await write('answer',{event_id:ended,member_id:ids.pl,status:'no'},'admin');assert.equal(h.answers.find(a=>a.event_id===ended).status,'no');
+  h=await write('guest',{event_id:ended,name:'管理者が追加',status:'yes'},'admin');const g=h.guests.find(x=>x.event_id===ended);
+  await db.query('update team_guests set created_by=$1 where id=$2',[ids.pl,g.id]);
+  await assert.rejects(rpc(db,'team_delete_guest',{p_key:'',p_admin:false,p_version:(await home('pl')).version,p_actor:'x',p_id:g.id},users.pl),/終了/);
+  // 終了前の回答を、終了後に履歴から取り消すこともできない
+  h=await write('answer',{event_id:later,member_id:ids.pl,status:'no',note:'変更'},'pl');const hist=h.history[0].id;
+  await db.query("update events set end_time='11:30' where id=$1",[later]);await db.query("update events set start_time='10:00' where id=$1",[later]);
+  await assert.rejects(write('undo_answer',{history_id:hist},'pl'),/終了/);
+ });
+ await t.test('removing a member closes up the roster numbers; restoring puts them last',async()=>{
+  let h;for(const [n,num] of [['四','4'],['五','5'],['六','6'],['背番号A','A-1']])h=await write('member',{squad:'main',name:n,number:num},'admin');
+  const id=n=>h.members.find(m=>m.name===n).id;const nums=()=>Object.fromEntries(h.members.filter(m=>m.squad==='main'&&m.active).map(m=>[m.name,m.number]));
+  h=await write('archive_member',{id:id('四'),active:false},'admin');
+  assert.deepEqual(nums(),{boss:'1',acc:'2',pl:'3','五':'4','六':'5','背番号A':'A-1'});
+  assert.equal(h.members.find(m=>m.name==='四').number,'');
+  h=await write('archive_member',{id:ids.acc,active:false},'admin');
+  assert.deepEqual(nums(),{boss:'1',pl:'2','五':'3','六':'4','背番号A':'A-1'});
+  h=await write('archive_member',{id:id('四'),active:true},'admin');assert.equal(nums()['四'],'5');
+  // 既存データの詰め直し（マイグレーション）：番号の抜けを詰め、削除済みの人の番号を外す
+  await db.query("update members set number='13' where id=$1",[id('六')]);await db.query("update members set number='12' where id=$1",[ids.acc]);
+  await db.exec(fs.readFileSync(path.join(root,'db/finance.sql'),'utf8'));
+  h=await home('admin');
+  const after=Object.fromEntries(h.members.filter(m=>m.squad==='main'&&m.active).map(m=>[m.name,m.number]));
+  assert.deepEqual(after,{boss:'1',pl:'2','五':'3','四':'4','六':'5','背番号A':'A-1'});
+  assert.equal(h.members.find(m=>m.id===ids.acc).number,'');
+ });
 });

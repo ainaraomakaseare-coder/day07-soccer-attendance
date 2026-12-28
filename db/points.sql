@@ -72,7 +72,8 @@ begin
   r:=r||jsonb_build_object('my_point_requests',coalesce((select jsonb_agg(jsonb_build_object('id',id,'amount',amount,'created_at',created_at) order by created_at)
    from team_point_requests where member_id=p_me.id and status='pending'),'[]'::jsonb));
  end if;
- if p_admin is true then
+ -- 会計係（finance.sql）も、追加申請の処理と退会時の返金額の確認のために全員の残数を受け取る。
+ if p_admin is true or coalesce(p_me.is_treasurer,false) then
   r:=r||jsonb_build_object(
    'points',coalesce((select jsonb_object_agg(id,app_member_points(id)) from members where squad='main'),'{}'::jsonb),
    'point_requests',coalesce((select jsonb_agg(jsonb_build_object('id',q.id,'member_id',q.member_id,'amount',q.amount,'created_at',q.created_at) order by q.created_at)
@@ -115,18 +116,34 @@ begin
 end $$;
 revoke all on function app_ledger_charge_sync(uuid,uuid,uuid,text) from public,anon,authenticated;
 
--- 会計の概要（全員に公開）。明細は管理者だけ。
--- 口座残高 = 開始残高＋確定済みの収入−支出。チャージ残高 = 有効メンバーの未使用ポイントの返金相当額
--- （残数×1回の参加費。ちょうど1回分のチャージ数ならチャージ額）。余剰金 = 口座残高−チャージ残高。
+-- 会計の概要（全員に公開）。柴野さん案の計算式（2026-12）。
+-- チャージ残高 = チャージの入金額 − メンバー参加数×参加費（回ごとの記録） − 退会時の返金
+-- 余剰金     = 開始残高 ＋ メンバー参加数×参加費 ＋ 回ごとの収入（助っ人参加数×助っ人参加費） − グラウンド代 ＋ その他の収入 − その他の支出（イベント等）
+-- 口座残高   = チャージ残高 ＋ 余剰金（= 開始残高＋確定済みの収入−支出。実際の口座との照合用）
+-- 未確定（予定）の記録は含めない。
 create or replace function app_finance_summary() returns jsonb
 language plpgsql stable security definer set search_path=public,pg_temp as $$
-declare cfg team_config; account bigint; charge bigint;
+declare cfg team_config; x record; charge bigint; account bigint;
 begin
  select * into cfg from team_config where id=1;
- select cfg.main_opening+coalesce(sum(coalesce(income,fee*people)-expense),0) into account from team_ledger where squad='main' and not planned;
- select coalesce(sum(case when r=cfg.charge_points then cfg.charge_unit when r>0 then r*cfg.main_fee else 0 end),0) into charge
-  from (select (app_member_points(id)->>'remaining')::int r from members where squad='main' and active) x;
- return jsonb_build_object('account_balance',account,'charge_balance',charge,'surplus',account-charge,'point_value',cfg.main_fee);
+ select
+  coalesce(sum(case when charge_member_id is not null then coalesce(income,fee*people)-expense else 0 end),0) charge_in,
+  coalesce(sum(case when refund_member_id is not null then expense-coalesce(income,fee*people) else 0 end),0) refunds,
+  coalesce(sum(member_people),0) member_count,
+  coalesce(sum(case when charge_member_id is null and refund_member_id is null and (event_id is not null or member_people>0) then people else 0 end),0) guest_count,
+  coalesce(sum(case when charge_member_id is null and refund_member_id is null and (event_id is not null or member_people>0) then coalesce(income,fee*people) else 0 end),0) session_income,
+  coalesce(sum(case when charge_member_id is null and refund_member_id is null and (event_id is not null or member_people>0) then expense else 0 end),0) session_expense,
+  coalesce(sum(case when charge_member_id is null and refund_member_id is null and event_id is null and member_people=0 then coalesce(income,fee*people) else 0 end),0) other_income,
+  coalesce(sum(case when charge_member_id is null and refund_member_id is null and event_id is null and member_people=0 then expense else 0 end),0) other_expense,
+  coalesce(sum(coalesce(income,fee*people)-expense),0) net
+ into x from team_ledger where squad='main' and not planned;
+ charge:=x.charge_in-x.member_count*cfg.main_fee-x.refunds;
+ account:=cfg.main_opening+x.net;
+ return jsonb_build_object('account_balance',account,'charge_balance',charge,'surplus',account-charge,
+  'point_value',cfg.main_fee,'guest_fee',cfg.guest_fee,'opening',cfg.main_opening,
+  'charge_in',x.charge_in,'refunds',x.refunds,'member_count',x.member_count,'member_fees',x.member_count*cfg.main_fee,
+  'guest_count',x.guest_count,'session_income',x.session_income,'session_expense',x.session_expense,
+  'other_income',x.other_income,'other_expense',x.other_expense);
 end $$;
 revoke all on function app_finance_summary() from public,anon,authenticated;
 
@@ -159,7 +176,7 @@ begin
  elsif p_action='cancel_request' then
   select * into q from team_point_requests where id=nullif(p_data->>'id','')::uuid and status='pending' for update;
   if not found then raise exception '申請が見つかりません'; end if;
-  if p_admin is not true and q.member_id is distinct from me.id then raise exception '自分の申請だけ取り消せます' using errcode='42501'; end if;
+  if p_admin is not true and q.member_id is distinct from me.id and not coalesce(me.is_treasurer,false) then raise exception '自分の申請だけ取り消せます' using errcode='42501'; end if;
   update team_point_requests set status='cancelled',resolved_at=now(),resolved_by=actor_name where id=q.id;
   insert into team_history(actor,action,entity,before_value,squad)
    select actor_name,'points_request_cancel','member:'||q.member_id,jsonb_build_object('name',name,'amount',q.amount),'main' from members where id=q.member_id;

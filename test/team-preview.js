@@ -5,6 +5,8 @@ const port=Number(process.env.PREVIEW_PORT||8173);
 const publicFiles=['team.html','team.css','js/export-template.js','js/export.js','js/team.js','js/team-model.js','js/db.js','js/auth.js','teian.html'];
 (async()=>{
  const db=await createDB();
+ // プレビューは実際の時刻で動かす（テスト用の固定時刻を戻す）。
+ await db.exec('create or replace function app_now() returns timestamptz language sql stable as $$ select now() $$');
  const admin='a'.repeat(32),key='b'.repeat(32);
  await db.query("update team_config set team_name='FCアガペ（検証用）',admin_token=$1,shared_token=$2",[admin,key]);
  const write=async(action,payload)=>{const c=(await db.query('select data_version from team_config')).rows[0];return rpc(db,'team_write',{p_key:admin,p_admin:true,p_version:c.data_version,p_actor:'デモ担当',p_action:action,p_data:payload});};
@@ -27,7 +29,11 @@ const publicFiles=['team.html','team.css','js/export-template.js','js/export.js'
  await write('answer',{event_id:e.id,member_id:m.id,status:'yes',car:'yes',vehicle_plate:'横浜 300 あ 1234'});
  await write('guest',{event_id:e.id,name:'体験ゲスト',invited_by:'テスト選手B',status:'yes',car:false});
  await write('notice',{squad:'main',body:'飲み物を忘れずに。遅刻の連絡は各予定の回答欄に記入できます。',notice_date:day(0)});
- await write('ledger',{squad:'main',entry_date:day(-8),description:'体育館利用',expense:2600,fee:300,people:20});
+ {const past=h.events.find(x=>x.event_date===day(-8));
+  await write('ledger',{squad:'main',entry_date:day(-9),description:'チャージ（'+m.name+'）',expense:0,fee:0,people:0,income:2000,charge_member_id:m.id});
+  await write('ledger',{squad:'main',entry_date:day(-8),description:'泉スポーツセンター',expense:4000,fee:300,people:2,member_people:12,event_id:past?.id||''});}
+ // 2人目を会計係にして、権限の選択を確認できるようにする。
+ {const t=h.members.filter(x=>x.squad==='main')[1];await db.query("insert into auth.users(id,email) values('44444444-4444-4444-8444-444444444444','treasurer@example.com')");await db.query("update members set email='treasurer@example.com',is_treasurer=true where id=$1",[t.id]);}
  await write('bib',{number:'01',member_id:j.id,state:'loaned',loan_date:day(-3)});
  let queue=Promise.resolve();
  const server=http.createServer(async(req,res)=>{
